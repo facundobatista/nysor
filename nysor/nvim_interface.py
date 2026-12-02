@@ -8,9 +8,7 @@ import asyncio
 import logging
 import os
 import subprocess
-import socket
 import time
-import uuid
 
 import msgpack
 
@@ -51,7 +49,7 @@ def ext_hook(code, data):
 
 
 class NvimInterface:
-    """Interface with a Neovim process through RPC on a file socket."""
+    """Interface with a Neovim process through RPC on its standard pipes (embed mode)."""
 
     def __init__(self, nvim_exec_path, loop, notification_handler, quit_callback):
         self._loop = loop
@@ -65,32 +63,30 @@ class NvimInterface:
         self._neovim_already_finished = False
         self._neovim_being_quited = False
 
-        _sock_path = self._get_unique_sock_path()
-        logger.info("Starting Neovim process, communicating through {!r}", _sock_path)
+        logger.info("Starting Neovim process in embed mode")
         # the caller (see main.py) always resolves this to a concrete path -- kept here (rather
         # than resolved again) so we always know, and can later report, the actual binary in use
         self.nvim_exec_path = nvim_exec_path
         try:
-            self._proc = subprocess.Popen([nvim_exec_path, "--headless", "--listen", _sock_path])
+            self._proc = subprocess.Popen(
+                [nvim_exec_path, "--headless", "--embed"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                bufsize=0,
+            )
         except FileNotFoundError as exc:
             logger.error("File not found when trying to run nvim: {!r}", exc)
             raise NeovimExecutableNotFound()
 
-        tini = time.time()
-        while True:
-            if os.path.exists(_sock_path):
-                break
-            logger.debug("Wait nvim process to start")
-            # yes, we block; if we want to go fully async here we need to find out a better
-            # way to ensure that nvim is really up
-            time.sleep(.05)
-        tdelta = time.time() - tini
-        logger.debug("Neovim process started! it took {:d} ms", int(tdelta / 1000))
-
-        self._client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._client.setblocking(False)
-        self._client.connect(_sock_path)
-        self._loop.add_reader(self._client, self._receive_responses)
+        # the msgpack-rpc channel lives on the subprocess' stdio; both ends are non-blocking so
+        # reads and writes go through the event loop and never freeze the GUI (a write short on
+        # pipe capacity waits for writability, see _send_payload)
+        self._stdin = self._proc.stdin
+        self._stdout = self._proc.stdout
+        os.set_blocking(self._stdin.fileno(), False)
+        os.set_blocking(self._stdout.fileno(), False)
+        self._send_lock = asyncio.Lock()
+        self._loop.add_reader(self._stdout, self._receive_responses)
         logger.info("Neovim connection done")
 
         self._callbacks = {}
@@ -133,16 +129,6 @@ class NvimInterface:
             return True
 
         return False
-
-    def _get_unique_sock_path(self):
-        """Return an unique path, validating it's not in disk."""
-        while True:
-            uniqueid = uuid.uuid4().hex
-            path = f"/tmp/nysor-subnvim-{uniqueid}.s"
-            if os.path.exists(path):
-                logger.warning("Found an unique path already in disk: {!r}", path)
-            else:
-                return path
 
     async def quit(self):
         """Finish neovim and close the process.
@@ -236,18 +222,43 @@ class NvimInterface:
             self._cb_counter, method, params,
         )
         try:
-            await self._loop.sock_sendall(self._client, payload)
+            await self._send_payload(payload)
         except BrokenPipeError:
             if not self._neovim_being_quited and not self._neovim_already_finished:
                 raise
+
+    async def _send_payload(self, payload):
+        """Write a payload to Neovim's stdin, waiting for pipe capacity if needed.
+
+        The lock keeps whole messages contiguous: without it, two coroutines hitting a
+        full pipe could interleave their chunks while waiting for writability.
+        """
+        fd = self._stdin.fileno()
+        view = memoryview(payload)
+        async with self._send_lock:
+            while view:
+                try:
+                    written = os.write(fd, view)
+                except BlockingIOError:
+                    # fd does not accept even a single byte, so let's register a writer there,
+                    # and when it's usable again the loop will set the result in 'writable'
+                    # and unblock us
+                    writable = self._loop.create_future()
+                    self._loop.add_writer(fd, writable.set_result, None)
+                    try:
+                        await writable
+                    finally:
+                        self._loop.remove_writer(fd)
+                else:
+                    view = view[written:]
 
     def _read_messages(self):
         """Get messages from nvim."""
         while True:
             try:
-                data = self._client.recv(4096)
+                data = os.read(self._stdout.fileno(), 4096)
             except BlockingIOError:
-                data = ""
+                data = b""
             if not data:
                 break
 
@@ -301,6 +312,6 @@ class NvimInterface:
             # final response to read
             logger.info("Neovim process finished")
             self._neovim_already_finished = True
-            self._loop.remove_reader(self._client)
+            self._loop.remove_reader(self._stdout)
             self._quit_callback()
             self._quit_processed.set()  # 'quit' processed satisfactorily: Neovim ended

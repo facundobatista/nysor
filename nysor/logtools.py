@@ -28,7 +28,7 @@ LOG_LEVELS = {
 _LOGFILE_ENVVAR = "NYSOR_LOGFILE_LEVEL"
 _LOGS_DIR = Path(platformdirs.user_log_dir("nysor"))
 
-_LOG_FORMAT = "%(asctime)s.%(msecs)03d %(levelname)-8s %(prefix)-7s %(message)s"
+_LOG_FORMAT = "%(asctime)s %(levelname)-8s %(prefix)s %(message)s"
 
 _ORIG_GETLOGGER = logging.getLogger
 _ORIG_MAKERECORD = logging.Logger.makeRecord

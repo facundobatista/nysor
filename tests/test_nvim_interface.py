@@ -5,9 +5,8 @@
 """Tests for nysor/nvim_interface.py."""
 
 import asyncio
-import os
 import socket
-import uuid
+import subprocess
 from unittest.mock import MagicMock
 
 import msgpack
@@ -29,23 +28,18 @@ from nysor.nvim_interface import (
 # ---------------------------------------------------------------------------
 
 class NeovimMock:
-    """Real Unix socket server speaking msgpack-RPC, for testing NvimInterface."""
+    """Socket pair speaking msgpack-RPC, simulating Neovim's embed stdio channel."""
 
-    def __init__(self, sock_path):
-        self.sock_path = sock_path
+    def __init__(self):
+        self._conn, client_end = socket.socketpair()
+        self._conn.setblocking(False)
+        client_end.setblocking(False)
         self.proc = MagicMock()
         self.proc.poll.return_value = None
-        self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._server.bind(self.sock_path)
-        self._server.listen(1)
-        self._conn = None
+        # the interface reads and writes the very same channel, as with a real embed pair
+        self.proc.stdin = client_end
+        self.proc.stdout = client_end
         self._unpacker = msgpack.Unpacker(raw=False)
-
-    async def accept(self):
-        """Accept the connection from NvimInterface."""
-        loop = asyncio.get_event_loop()
-        self._server.setblocking(False)
-        self._conn, _ = await loop.sock_accept(self._server)
 
     async def recv_request(self):
         """Read and parse the next RPC request sent by NvimInterface.
@@ -84,10 +78,8 @@ class NeovimMock:
         self.proc.poll.return_value = return_code
 
     def close(self):
-        """Close the server and any open connections."""
-        if self._conn is not None:
-            self._conn.close()
-        self._server.close()
+        """Close the mock's end of the channel."""
+        self._conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -107,46 +99,27 @@ _API_RESPONSE = [
 
 
 @pytest.fixture
-def sock_path():
-    """Provide a short socket path and clean it up after the test.
-
-    We need to do this manually as if we rely on tmp_path the result socket path is
-    too long for what is allowed in MacOS.
-    """
-    path = f".tmptest-{uuid.uuid4().hex[:8]}.s"
-    try:
-        yield path
-    finally:
-        if os.path.exists(path):
-            os.unlink(path)
-
-
-@pytest.fixture
-async def nvim(mocker, sock_path):
+async def nvim(mocker):
     """NvimInterface connected to a NeovimMock, with _get_api_info mocked out."""
-    mock = NeovimMock(sock_path)
+    mock = NeovimMock()
     mocker.patch.object(NvimInterface, "_get_api_info")
-    mocker.patch.object(NvimInterface, "_get_unique_sock_path", return_value=mock.sock_path)
     mocker.patch("nysor.nvim_interface.subprocess.Popen", return_value=mock.proc)
     loop = asyncio.get_event_loop()
     interface = NvimInterface(
         "nvim", loop, notification_handler=MagicMock(), quit_callback=MagicMock())
-    await mock.accept()
     yield interface, mock
     mock.close()
 
 
 @pytest.fixture
-async def nvim_with_api(mocker, sock_path):
+async def nvim_with_api(mocker):
     """NvimInterface with real _get_api_info; mock responds to nvim_get_api_info."""
-    mock = NeovimMock(sock_path)
+    mock = NeovimMock()
     mocker.patch.dict(_EXT_TYPE_CODES, {}, clear=True)
-    mocker.patch.object(NvimInterface, "_get_unique_sock_path", return_value=mock.sock_path)
     mocker.patch("nysor.nvim_interface.subprocess.Popen", return_value=mock.proc)
     loop = asyncio.get_event_loop()
     interface = NvimInterface(
         "nvim", loop, notification_handler=MagicMock(), quit_callback=MagicMock())
-    await mock.accept()
     msgid, method, _ = await mock.recv_request()
     assert method == "nvim_get_api_info"
     await mock.send_response(msgid, result=_API_RESPONSE)
@@ -178,45 +151,29 @@ class TestExtHook:
         assert ext_hook(0, msgpack.packb(1000)) == ["Buffer", 1000]  # b'\xcd\x03\xe8'
 
 
-class TestGetUniqueSockPath:
-
-    def test_returns_nonexistent_path(self):
-        """Returned path follows the expected format and does not exist on disk."""
-        path = NvimInterface._get_unique_sock_path(None)
-        assert path.startswith("/tmp/nysor-subnvim-")
-        assert path.endswith(".s")
-        assert not os.path.exists(path)
-
-    def test_retries_on_collision(self, mocker, logs):
-        """Retries and logs a warning when the generated path already exists."""
-        mocker.patch("nysor.nvim_interface.os.path.exists", side_effect=[True, False])
-        NvimInterface._get_unique_sock_path(None)
-        assert "Found an unique path already in disk" in logs.warning
-
-
 class TestNvimInterfaceInit:
 
-    async def test_normal_startup(self, mocker, sock_path):
+    async def test_normal_startup(self, mocker):
         """Process is launched with the correct arguments on normal startup."""
-        mock = NeovimMock(sock_path)
+        mock = NeovimMock()
         mocker.patch.object(NvimInterface, "_get_api_info")
-        mocker.patch.object(NvimInterface, "_get_unique_sock_path", return_value=mock.sock_path)
         popen_mock = mocker.patch("nysor.nvim_interface.subprocess.Popen", return_value=mock.proc)
         loop = asyncio.get_event_loop()
         iface = NvimInterface("nvim", loop, MagicMock(), MagicMock())
-        await mock.accept()
-        popen_mock.assert_called_once_with(["nvim", "--headless", "--listen", mock.sock_path])
+        popen_mock.assert_called_once_with(
+            ["nvim", "--headless", "--embed"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        )
         assert iface.nvim_exec_path == "nvim"
         mock.close()
 
-    def test_executable_not_found(self, mocker, sock_path):
+    def test_executable_not_found(self, mocker):
         """FileNotFoundError from Popen raises NeovimExecutableNotFound."""
-        mock = NeovimMock(sock_path)
-        mocker.patch.object(NvimInterface, "_get_unique_sock_path", return_value=mock.sock_path)
         mocker.patch("nysor.nvim_interface.subprocess.Popen", side_effect=FileNotFoundError)
         with pytest.raises(NeovimExecutableNotFound):
             NvimInterface("bad_nvim", MagicMock(), MagicMock(), MagicMock())
-        mock.close()
 
 
 class TestNvimInterfaceGetApiInfo:
@@ -317,13 +274,13 @@ class TestNvimInterfaceRequest:
         """BrokenPipeError while quitting is silenced."""
         interface, _ = nvim
         interface._neovim_being_quited = True
-        mocker.patch.object(interface._loop, "sock_sendall", side_effect=BrokenPipeError)
+        mocker.patch.object(interface, "_send_payload", side_effect=BrokenPipeError)
         await interface._request(None, None, "some_method")  # must not raise
 
     async def test_broken_pipe_outside_quit_raised(self, nvim, mocker):
         """BrokenPipeError outside of a quit sequence is re-raised."""
         interface, _ = nvim
-        mocker.patch.object(interface._loop, "sock_sendall", side_effect=BrokenPipeError)
+        mocker.patch.object(interface, "_send_payload", side_effect=BrokenPipeError)
         with pytest.raises(BrokenPipeError):
             await interface._request(None, None, "some_method")
 
