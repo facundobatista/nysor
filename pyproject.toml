@@ -27,7 +27,7 @@ dependencies = [
     "msgpack==1.2.4",
     "platformdirs==4.14.9",
     "psutil==7.2.2",
-    "qasync==0.28.0",
+    "qasync==0.29.1",
 ]
 dynamic = ["version"]
 
